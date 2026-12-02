@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	"ChatWire/cwlog"
 	"ChatWire/disc"
 	"ChatWire/glob"
+	"ChatWire/sclean"
 )
 
 func getMapTypeNum(mapt string) int {
@@ -192,18 +195,104 @@ func buildNewMapArgs(filename string, haveSeed bool, seed int, settings mapCreat
 	return factargs
 }
 
-func runMapCreateCommand(factargs []string) error {
+var (
+	factorioMapCreateError  = regexp.MustCompile(`^(?:[0-9]+\.[0-9]+\s+)?(?:Error|Fatal)(?:\s+[^\s:]+:[0-9]+)?:\s*(.+)$`)
+	invalidAutoplaceControl = regexp.MustCompile(`^"([^"\r\n]+)" is not a valid autoplace control name\.$`)
+)
+
+func mapCreateErrorDetail(output string) string {
+	var detail string
+	for line := range strings.Lines(output) {
+		if match := factorioMapCreateError.FindStringSubmatch(strings.TrimSpace(line)); match != nil {
+			detail = match[1]
+		}
+	}
+	return detail
+}
+
+func mapCreateReportDetail(detail string) string {
+	// Keep room for the surrounding Discord message and any fallback error.
+	detail = strings.ReplaceAll(detail, "@", "@\u200b")
+	return strings.ToValidUTF8(sclean.TruncateStringEllipsis(detail, 500), "")
+}
+
+func runMapCreateCommand(factargs []string) (string, error) {
 	lbuf := fmt.Sprintf("EXEC: %v ARGS: %v", GetFactorioBinary(), strings.Join(factargs, " "))
 	cwlog.DoLogCW(lbuf)
 
 	cmd := exec.Command(GetFactorioBinary(), factargs...)
-	_, err := cmd.CombinedOutput()
+	output, err := cmd.CombinedOutput()
 	if err != nil {
+		detail := mapCreateErrorDetail(string(output))
 		mapErr := fmt.Errorf("an error occurred attempting to generate the map: %w", err)
-		cwlog.DoLogCW(mapErr.Error())
-		return mapErr
+		if detail != "" {
+			mapErr = fmt.Errorf("%w (Factorio: %s)", mapErr, mapCreateReportDetail(detail))
+		}
+		cwlog.DoLogCW("%v", mapErr)
+		return detail, mapErr
 	}
-	return nil
+	return "", nil
+}
+
+func removeInvalidAutoplaceControl(source, destination, control string) (bool, error) {
+	data, err := os.ReadFile(source)
+	if err != nil {
+		return false, err
+	}
+	var settings map[string]json.RawMessage
+	if err := json.Unmarshal(data, &settings); err != nil {
+		return false, err
+	}
+	data, ok := settings["autoplace_controls"]
+	if !ok {
+		return false, nil
+	}
+	var controls map[string]json.RawMessage
+	if err := json.Unmarshal(data, &controls); err != nil {
+		return false, err
+	}
+	if _, ok := controls[control]; !ok {
+		return false, nil
+	}
+	delete(controls, control)
+	data, err = json.Marshal(controls)
+	if err != nil {
+		return false, err
+	}
+	settings["autoplace_controls"] = data
+	data, err = json.Marshal(settings)
+	if err != nil {
+		return false, err
+	}
+	return true, os.WriteFile(destination, data, 0600)
+}
+
+func createMapWithSettings(filename string, haveSeed bool, seed int, settings mapCreateSettings) error {
+	temporarySettings := filepath.Join(filepath.Dir(filename), "map-gen-settings.retry.json")
+
+	for {
+		detail, err := runMapCreateCommand(buildNewMapArgs(filename, haveSeed, seed, settings))
+		if err == nil || !settings.usesGenerator() {
+			return err
+		}
+		match := invalidAutoplaceControl.FindStringSubmatch(detail)
+		if match == nil {
+			return err
+		}
+		control := match[1]
+		removed, removeErr := removeInvalidAutoplaceControl(settings.mapGenSettingsPath, temporarySettings, control)
+		if removeErr != nil {
+			return fmt.Errorf("%w (could not prepare map generation retry: %v)", err, removeErr)
+		}
+		if !removed {
+			return err
+		}
+		if removeErr := os.Remove(filename); removeErr != nil && !os.IsNotExist(removeErr) {
+			return fmt.Errorf("%w (could not remove partial save before retry: %v)", err, removeErr)
+		}
+		LogCMS(cfg.Local.Channel.ChatChannel, fmt.Sprintf("Turning off rejected resource setting %s in the temporary preset and retrying map generation.", mapCreateReportDetail(fmt.Sprintf("%q", control))))
+		settings.mapGenSettingsPath = temporarySettings
+	}
 }
 
 func GenNewMap() (string, error) {
@@ -253,17 +342,16 @@ func GenNewMap() (string, error) {
 	sName := "gen-" + ourcode + ".zip"
 
 	filename := filepath.Join(staging, sName)
-	factargs := buildNewMapArgs(filename, haveSeed, ourseed, createSettings)
 	announceMapGeneratorFallback(createSettings.fallbackNotice)
 
-	if err := runMapCreateCommand(factargs); err != nil {
+	if err := createMapWithSettings(filename, haveSeed, ourseed, createSettings); err != nil {
 		if !createSettings.usingCachedGenerator {
 			return "", err
 		}
 
 		cwlog.DoLogCW("GenNewMap: cached map generator %q failed: %v", createSettings.generator, err)
 		fallbackSettings := createSettings.withoutGenerator()
-		msg := fmt.Sprintf("**MAP GENERATOR FALLBACK:** Cached generator %q failed while generating the map. Retrying with %s", createSettings.generator, describeMapGeneratorFallbackTarget(fallbackSettings.preset))
+		msg := fmt.Sprintf("**MAP GENERATOR FALLBACK:** Cached generator %q failed: %v. %s", createSettings.generator, err, describeMapGeneratorFallbackTarget(fallbackSettings.preset))
 		LogCMS(cfg.Local.Channel.ChatChannel, msg)
 
 		if removeErr := os.Remove(filename); removeErr != nil && !os.IsNotExist(removeErr) {
@@ -271,7 +359,7 @@ func GenNewMap() (string, error) {
 		}
 
 		fallbackArgs := buildNewMapArgs(filename, haveSeed, ourseed, fallbackSettings)
-		if fallbackErr := runMapCreateCommand(fallbackArgs); fallbackErr != nil {
+		if _, fallbackErr := runMapCreateCommand(fallbackArgs); fallbackErr != nil {
 			return "", fmt.Errorf("%w; fallback after cached map generator also failed: %v", err, fallbackErr)
 		}
 	}

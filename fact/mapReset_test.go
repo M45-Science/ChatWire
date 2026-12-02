@@ -10,6 +10,7 @@ import (
 	"ChatWire/cfg"
 	"ChatWire/constants"
 	"ChatWire/disc"
+	"ChatWire/glob"
 )
 
 func TestBuildNewMapArgsNoGeneratorDefaultUsesPlainCreate(t *testing.T) {
@@ -201,6 +202,111 @@ func TestAnnounceMapGeneratorFallbackQueuesBoldDiscordNotice(t *testing.T) {
 		}
 	default:
 		t.Fatal("expected fallback notice to be queued")
+	}
+}
+
+func TestMapResetReportsFactorioCreateError(t *testing.T) {
+	logPath := setupMapCreateErrorTest(t)
+	writeMapCreateTestFile(t, cfg.Global.Paths.Binaries.FactBinary, `#!/bin/sh
+printf '%s\n' '  10.699 Factorio initialised' '  10.800 Goodbye'
+printf '%s\n' '   0.000 Error Util.cpp:81: Failed to parse map settings: bad JSON.' >&2
+exit 1
+`, 0755)
+
+	_, err := mapResetAfterStop(false)
+	const detail = "Failed to parse map settings: bad JSON."
+	if err == nil || !strings.Contains(err.Error(), detail) || !strings.Contains(err.Error(), "exit status 1") {
+		t.Fatalf("unexpected reset error: %v", err)
+	}
+	assertMapCreateReports(t, logPath, detail)
+}
+
+func TestMapResetRetriesUnsupportedAutoplaceControls(t *testing.T) {
+	logPath := setupMapCreateErrorTest(t)
+	cfg.Local.Settings.MapGenerator = constants.CustomMapGeneratorName
+	genPath, settingsPath := cfg.GetMapGeneratorFiles(constants.CustomMapGeneratorName)
+	if err := os.MkdirAll(filepath.Dir(genPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	const original = `{"autoplace_controls":{"coal":{"frequency":1},"crude-oil":{"frequency":1},"enemy-base":{"frequency":0}},"peaceful_mode":true}`
+	writeMapCreateTestFile(t, genPath, original, 0644)
+	writeMapCreateTestFile(t, settingsPath, `{}`, 0644)
+	writeTransitionSave(t, "fixture.zip", 'A')
+	writeMapCreateTestFile(t, cfg.Global.Paths.Binaries.FactBinary, `#!/bin/sh
+set -eu
+for control in coal crude-oil; do
+    if [ "$control" = crude-oil ]; then
+        grep -Fq 'Turning off rejected resource setting "coal"' chatwire.log
+    fi
+    if grep -q "\"$control\"" "$4"; then
+        : > "$2"
+        printf '   0.000 Error Util.cpp:81: "%s" is not a valid autoplace control name.\n' "$control" >&2
+        exit 1
+    fi
+done
+grep -Fq 'Turning off rejected resource setting "crude-oil"' chatwire.log
+test ! -e "$2"
+grep -Fq '"enemy-base":{"frequency":0}' "$4"
+grep -Fq '"peaceful_mode":true' "$4"
+test "$(cat "$6")" = '{}'
+cp fixture.zip "$2"
+`, 0755)
+
+	name, err := GenNewMap()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if valid, _ := CheckSave(cfg.GetSavesFolder(), name, false); !valid {
+		t.Fatalf("missing valid generated save %q", name)
+	}
+	source, err := os.ReadFile(genPath)
+	if err != nil || string(source) != original {
+		t.Fatalf("original map generator settings changed: %s, %v", source, err)
+	}
+	assertMapCreateReports(t, logPath, `Turning off rejected resource setting "coal"`)
+	assertMapCreateReports(t, logPath, `Turning off rejected resource setting "crude-oil"`)
+}
+
+func setupMapCreateErrorTest(t *testing.T) string {
+	t.Helper()
+	root := setupSaveTransitionTest(t)
+	drainMapResetCMS()
+	t.Cleanup(drainMapResetCMS)
+	cfg.Global.Paths.Binaries.FactBinary = filepath.Join(root, "fake-factorio")
+	cfg.Local.Channel.ChatChannel = "map-reset-test"
+	logPath := filepath.Join(root, "chatwire.log")
+	log, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldLog := glob.CWLogDesc
+	glob.CWLogDesc = log
+	t.Cleanup(func() { glob.CWLogDesc = oldLog; _ = log.Close() })
+	return logPath
+}
+
+func writeMapCreateTestFile(t *testing.T, path, content string, perm os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), perm); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertMapCreateReports(t *testing.T, logPath, detail string) {
+	t.Helper()
+	logged, err := os.ReadFile(logPath)
+	if err != nil || !strings.Contains(string(logged), detail) {
+		t.Fatalf("missing diagnostic %q in ChatWire log: %s, %v", detail, logged, err)
+	}
+	for {
+		select {
+		case queued := <-disc.CMSChan:
+			if queued.Channel == cfg.Local.Channel.ChatChannel && strings.Contains(queued.Text, detail) {
+				return
+			}
+		default:
+			t.Fatalf("missing diagnostic %q in Discord queue", detail)
+		}
 	}
 }
 
