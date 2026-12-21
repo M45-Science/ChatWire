@@ -51,7 +51,7 @@ func SyncModsService(optionalFileName string) bool {
 		return false
 	}
 
-	tempargs := []string{"--sync-mods", fileName}
+	tempargs := []string{"--sync-mods", fileName, "--mod-directory", cfg.GetModsFolder()}
 
 	// Hard timeout for the full sync operation.
 	ctx, cancel := context.WithTimeout(context.Background(), constants.SyncModsHardTimeout)

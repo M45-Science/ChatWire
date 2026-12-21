@@ -217,6 +217,8 @@ func mapCreateReportDetail(detail string) string {
 }
 
 func runMapCreateCommand(factargs []string) (string, error) {
+	// Use the same enabled mods and startup settings as the server launch.
+	factargs = append(factargs, "--mod-directory", cfg.GetModsFolder())
 	lbuf := fmt.Sprintf("EXEC: %v ARGS: %v", GetFactorioBinary(), strings.Join(factargs, " "))
 	cwlog.DoLogCW(lbuf)
 

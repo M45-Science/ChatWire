@@ -101,6 +101,7 @@ func LaunchFactorio(generation uint64, saveName string) error {
 		tempargs = append(tempargs, "--start-server")
 		tempargs = append(tempargs, fileName)
 	}
+	tempargs = append(tempargs, "--mod-directory", cfg.GetModsFolder())
 
 	tempargs = append(tempargs, "--rcon-port")
 	tempargs = append(tempargs, rconportStr)

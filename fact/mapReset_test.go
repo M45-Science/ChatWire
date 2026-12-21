@@ -234,6 +234,8 @@ func TestMapResetRetriesUnsupportedAutoplaceControls(t *testing.T) {
 	writeTransitionSave(t, "fixture.zip", 'A')
 	writeMapCreateTestFile(t, cfg.Global.Paths.Binaries.FactBinary, `#!/bin/sh
 set -eu
+test "$7" = '--mod-directory'
+test "$8" = "$PWD/srv/factorio/mods/"
 for control in coal crude-oil; do
     if [ "$control" = crude-oil ]; then
         grep -Fq 'Turning off rejected resource setting "coal"' chatwire.log
