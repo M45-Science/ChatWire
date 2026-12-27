@@ -137,6 +137,8 @@ func GetModList() (ModListData, error) {
 	return serverMods, nil
 }
 
+const maxModInfoBytes = 1 << 20
+
 func modInfoRead(modName string, rawData []byte) *modZipInfo {
 	var archive *zip.Reader
 	if rawData == nil {
@@ -160,15 +162,23 @@ func modInfoRead(modName string, rawData []byte) *modZipInfo {
 		if path.Base(entry.Name) != "info.json" || strings.Count(entry.Name, "/") > 1 || entry.FileInfo().IsDir() {
 			continue
 		}
+		if entry.UncompressedSize64 > maxModInfoBytes {
+			cwlog.DoLogCW("ReadModZipInfo: info.json exceeds size limit")
+			return nil
+		}
 		file, err := entry.Open()
 		if err != nil {
 			cwlog.DoLogCW("ReadModZipInfo: %v", err)
 			return nil
 		}
 		defer file.Close()
-		data, err := io.ReadAll(file)
+		data, err := io.ReadAll(io.LimitReader(file, maxModInfoBytes+1))
 		if err != nil {
 			cwlog.DoLogCW("ReadModZipInfo: %v", err)
+			return nil
+		}
+		if len(data) > maxModInfoBytes {
+			cwlog.DoLogCW("ReadModZipInfo: info.json exceeds size limit")
 			return nil
 		}
 		var info modZipInfo
@@ -434,6 +444,14 @@ func downloadMods(downloadList []downloadData) string {
 			continue
 		}
 
+		// Reject oversized archives before opening compressed entries.
+		if fact.BytesHasZipBomb(data) {
+			emsg := "Download contains possible zip bomb."
+			cwlog.DoLogCW(emsg)
+			errorLog = emsg
+			continue
+		}
+
 		//Read the mod info.json
 		zipIJ := modInfoRead("", data)
 		if zipIJ == nil {
@@ -446,14 +464,6 @@ func downloadMods(downloadList []downloadData) string {
 		//Check if the mod info.json looks correct
 		if zipIJ.Name != dl.Name || zipIJ.Version != dl.Data.Version {
 			emsg := "Mod download info.json failed verification."
-			cwlog.DoLogCW(emsg)
-			errorLog = emsg
-			continue
-		}
-
-		//Check mod for zip bomb
-		if fact.BytesHasZipBomb(data) {
-			emsg := "Download contains possible zip bomb."
 			cwlog.DoLogCW(emsg)
 			errorLog = emsg
 			continue

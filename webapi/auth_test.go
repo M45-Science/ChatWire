@@ -18,6 +18,48 @@ func testAuth() *Auth {
 		return webcontrol.Actor{ID: id, Name: "Moderator"}, nil
 	})
 }
+
+func TestLoginLandingRateLimitPreservesNonceCapacity(t *testing.T) {
+	a := testAuth()
+	now := time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+	for i := 0; i < loginLandingBurst; i++ {
+		if _, err := a.landing(); err != nil {
+			t.Fatalf("login page %d unexpectedly limited: %v", i+1, err)
+		}
+	}
+	if _, err := a.landing(); err == nil {
+		t.Fatal("login page burst was not limited")
+	}
+	if got := len(a.nonces); got != loginLandingBurst {
+		t.Fatalf("stored nonces = %d, want %d", got, loginLandingBurst)
+	}
+	now = now.Add(time.Second / loginLandingRate)
+	if _, err := a.landing(); err != nil {
+		t.Fatalf("login page did not recover after refill: %v", err)
+	}
+	now = now.Add(5 * time.Minute)
+	if _, err := a.landing(); err != nil || len(a.nonces) != 1 {
+		t.Fatalf("expired nonces were not pruned: error=%v count=%d", err, len(a.nonces))
+	}
+}
+
+func TestLoginPageReturnsRetryAfterWhenLimited(t *testing.T) {
+	a := testAuth()
+	now := time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+	for i := 0; i < loginLandingBurst; i++ {
+		if _, err := a.landing(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &Server{config: Config{PublicOrigin: "https://control.example"}, auth: a}
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/login", nil))
+	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") != "1" {
+		t.Fatalf("limited login status=%d retry-after=%q", w.Code, w.Header().Get("Retry-After"))
+	}
+}
 func TestGrantConcurrentSingleUse(t *testing.T) {
 	a := testAuth()
 	token, _, err := a.issue(context.Background(), webcontrol.GrantRequest{UserID: "123", InteractionID: "456"})

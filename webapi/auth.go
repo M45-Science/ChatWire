@@ -12,6 +12,8 @@ import (
 
 const sessionCookie = "__Host-chatwire"
 const nonceCookie = "__Host-chatwire-login"
+const loginLandingRate = 5 // New login pages per second, across the service.
+const loginLandingBurst = 25
 
 type loginGrant struct {
 	UserID  string
@@ -25,15 +27,18 @@ type session struct {
 }
 type nonce struct{ Expires time.Time }
 type Auth struct {
-	mu           sync.Mutex
-	grants       map[string]loginGrant
-	sessions     map[string]session
-	nonces       map[string]nonce
-	interactions map[string]time.Time
-	issued       map[string]time.Time
-	epochs       map[string]uint64
-	now          func() time.Time
-	authorize    func(context.Context, string) (webcontrol.Actor, error)
+	mu            sync.Mutex
+	grants        map[string]loginGrant
+	sessions      map[string]session
+	nonces        map[string]nonce
+	interactions  map[string]time.Time
+	issued        map[string]time.Time
+	epochs        map[string]uint64
+	landingTokens float64
+	landingLast   time.Time
+	landingReady  bool
+	now           func() time.Time
+	authorize     func(context.Context, string) (webcontrol.Actor, error)
 }
 
 func newAuth(authorize func(context.Context, string) (webcontrol.Actor, error)) *Auth {
@@ -102,12 +107,27 @@ func (a *Auth) issue(ctx context.Context, r webcontrol.GrantRequest) (string, ti
 func (a *Auth) landing() (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	now := a.now()
+	if !a.landingReady {
+		a.landingTokens = loginLandingBurst
+		a.landingReady = true
+	} else if elapsed := now.Sub(a.landingLast); elapsed > 0 {
+		a.landingTokens += elapsed.Seconds() * loginLandingRate
+		if a.landingTokens > loginLandingBurst {
+			a.landingTokens = loginLandingBurst
+		}
+	}
+	a.landingLast = now
+	if a.landingTokens < 1 {
+		return "", errors.New("too many login requests")
+	}
 	a.prune()
 	if len(a.nonces) >= 10000 {
 		return "", errors.New("too many login requests")
 	}
+	a.landingTokens--
 	token := webcontrol.Token()
-	a.nonces[webcontrol.Digest(token)] = nonce{a.now().Add(5 * time.Minute)}
+	a.nonces[webcontrol.Digest(token)] = nonce{now.Add(5 * time.Minute)}
 	return token, nil
 }
 func (a *Auth) exchange(ctx context.Context, token, nonceToken string) (string, session, error) {

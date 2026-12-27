@@ -4,8 +4,27 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 )
+
+func TestModInfoRejectsOversizedCompressedEntry(t *testing.T) {
+	var buf bytes.Buffer
+	archive := zip.NewWriter(&buf)
+	entry, err := archive.Create("example/info.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := entry.Write([]byte(`{"name":"example","padding":"` + strings.Repeat("x", maxModInfoBytes) + `"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if info := modInfoRead("", buf.Bytes()); info != nil {
+		t.Fatalf("oversized info.json accepted: %+v", info)
+	}
+}
 
 func TestIsBaseMod(t *testing.T) {
 	bundledMods := []string{"base", "elevated-rails", "quality", "space-age", "recycler"}

@@ -45,6 +45,8 @@ import (
 	"ChatWire/util"
 )
 
+const maxMapExchangeDecodedBytes = 16 << 20
+
 // MapExchangeData contains the JSON payloads Factorio accepts as map settings.
 type MapExchangeData struct {
 	Version        [4]uint16
@@ -88,10 +90,13 @@ func ParseMapExchangeString(input string) (*MapExchangeData, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid or unsupported map exchange compression: %w", err)
 	}
-	raw, err := io.ReadAll(zr)
+	raw, err := io.ReadAll(io.LimitReader(zr, maxMapExchangeDecodedBytes+1))
 	closeErr := zr.Close()
 	if err != nil {
 		return nil, fmt.Errorf("unable to decompress map exchange string: %w", err)
+	}
+	if len(raw) > maxMapExchangeDecodedBytes {
+		return nil, fmt.Errorf("map exchange data exceeds %d bytes", maxMapExchangeDecodedBytes)
 	}
 	if closeErr != nil {
 		return nil, fmt.Errorf("unable to close map exchange decoder: %w", closeErr)

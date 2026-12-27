@@ -186,6 +186,7 @@ func (s *Server) protected(admin bool, fn func(http.ResponseWriter, *http.Reques
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	n, e := s.auth.landing()
 	if e != nil {
+		w.Header().Set("Retry-After", "1")
 		webcontrol.Error(w, 429, "rate_limited", "Try again shortly.")
 		return
 	}
